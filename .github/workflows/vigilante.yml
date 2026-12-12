@@ -1,0 +1,108 @@
+# Vigilante de inverhzu.eu.org (funciona en GitHub, sin portátil ni Claude).
+# Cada 3 horas:
+#  1. Si eu.org aprobó el dominio → añade el archivo CNAME (conecta el dominio a GitHub Pages)
+#     y avisa abriendo un issue (GitHub lo notifica por email).
+#  2. Cuando https://inverhzu.eu.org responde → avisa y se desactiva solo.
+#  3. Mientras espera: comprueba que deSEC siga sirviendo la zona (si no, avisa).
+#  4. Mantiene el repositorio activo para que GitHub no desactive esta tarea (regla de 60 días).
+# Este archivo vive en ~/Escritorio/INVERHZU/pages-repo/ y lo copia scripts/deploy-pages.sh.
+name: Vigilante inverhzu.eu.org
+
+on:
+  schedule:
+    - cron: "17 */3 * * *"
+  workflow_dispatch:
+    inputs:
+      prueba:
+        description: "Solo probar: escribir en el repo y enviar un aviso de prueba (no toca el dominio)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+  actions: write
+  pages: write
+
+concurrency:
+  group: vigilante
+  cancel-in-progress: false
+
+env:
+  DOMAIN: inverhzu.eu.org
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  vigilar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Comprobar y actuar
+        shell: bash
+        run: |
+          set -uo pipefail
+          git config user.name "vigilante-inverhzu"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # Abre un issue con ese título solo si no existe ya uno igual (evita repetir avisos).
+          avisar() {
+            local titulo="$1" cuerpo="$2"
+            if ! gh issue list --state all --limit 100 --json title --jq '.[].title' | grep -qxF "$titulo"; then
+              gh issue create --title "$titulo" --body "$cuerpo" || echo "No se pudo crear el issue"
+            fi
+          }
+
+          aprobado() {
+            for r in 1.1.1.1 8.8.8.8 9.9.9.9; do
+              dig +short +time=5 +tries=2 NS "$DOMAIN" @"$r" 2>/dev/null | grep -qi desec && return 0
+            done
+            return 1
+          }
+
+          if [ "${{ inputs.prueba }}" = "true" ]; then
+            git commit --allow-empty -m "Vigilante: prueba de escritura" && git push && echo "Escritura OK"
+            n=$(gh issue create --title "🔔 Prueba del vigilante ($(date +%F))" --body "Si recibiste este aviso por email, el vigilante podrá avisarte el día que eu.org apruebe $DOMAIN. Puedes ignorarlo.")
+            echo "Aviso OK: $n"; gh issue close "$n" >/dev/null || true
+            exit 0
+          fi
+
+          if [ -f CNAME ]; then
+            echo "Dominio ya conectado; comprobando que la página responda por HTTPS..."
+            if curl -fsS -m 30 -o /dev/null "https://$DOMAIN/"; then
+              gh api -X PUT "repos/$GITHUB_REPOSITORY/pages" -F https_enforced=true >/dev/null 2>&1 || true
+              avisar "✅ https://$DOMAIN ya está en línea" "La página de INVERHZU ya se ve en https://$DOMAIN — el vigilante se ha desactivado solo."
+              gh workflow disable "${{ github.workflow }}" || true
+            else
+              echo "Certificado HTTPS aún en preparación; se reintenta en la próxima ejecución."
+            fi
+            exit 0
+          fi
+
+          if aprobado; then
+            echo "¡eu.org aprobó el dominio! Conectando con GitHub Pages..."
+            echo "$DOMAIN" > CNAME
+            git add CNAME
+            git commit -m "Conectar dominio $DOMAIN (aprobado por eu.org)"
+            git push
+            gh api -X POST "repos/$GITHUB_REPOSITORY/pages/builds" >/dev/null 2>&1 || true
+            avisar "🎉 eu.org aprobó $DOMAIN" "El dominio ya está conectado a GitHub Pages. El certificado HTTPS puede tardar hasta 1 hora; recibirás otro aviso cuando https://$DOMAIN esté en línea."
+            exit 0
+          fi
+
+          echo "Aún no aprobado."
+          if [ -z "$(dig +short +time=5 +tries=3 SOA "$DOMAIN" @ns1.desec.io)" ] && [ -z "$(dig +short +time=5 +tries=3 SOA "$DOMAIN" @ns2.desec.org)" ]; then
+            avisar "⚠️ deSEC ya no responde por $DOMAIN" "Los nameservers de deSEC no devuelven la zona de $DOMAIN. Sin ella, eu.org no puede activar el dominio. Entra en https://desec.io y comprueba que el dominio sigue en tu cuenta."
+          fi
+
+          # Mantener vivo: GitHub desactiva las tareas programadas tras 60 días sin actividad.
+          # Doble mecanismo: reactivar por API (reinicia el contador) + commit vacío mensual.
+          gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/vigilante.yml/enable" >/dev/null 2>&1 || true
+          ultimo=$(git log -1 --format=%ct)
+          if [ $(( $(date +%s) - ultimo )) -gt $(( 30 * 86400 )) ]; then
+            git commit --allow-empty -m "Vigilante: mantener activo"
+            git push
+          fi
